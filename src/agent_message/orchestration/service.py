@@ -8,10 +8,12 @@ from collections.abc import Awaitable, Callable
 from pathlib import Path
 
 from .commands import SimpleCommand, parse_command
+from .monitor import ProgressMonitor
 from .router import MessageRouter
 from .scheduler import Scheduler
 from .spool import SpoolWatcher
 from .sync_spool import SyncSpoolWatcher
+from ..agents.usage import read_codex_usage
 from ..channels.feishu import FeishuError, FeishuGateway
 from ..core.config import AppConfig
 from ..core.models import InboundMessage, OutboxMessage
@@ -128,6 +130,19 @@ class BridgeService:
                 if delivered:
                     self.state.mark_outbox_sent(message.id)
 
+    async def _usage_loop(self) -> None:
+        while not self._closing:
+            request = self.state.next_usage_request()
+            if request is None:
+                await asyncio.sleep(1)
+                continue
+            request_id, owner = request
+            content = None
+            if self.state.is_authorized(owner):
+                _, content = await read_codex_usage(self.config)
+            if self.state.finish_usage_request(request_id, content):
+                self._outbox_wake.set()
+
     def _give_up(self, message: OutboxMessage, attempts: int, error: str) -> bool:
         """Drop an entry that keeps failing so it cannot block later replies.
 
@@ -166,31 +181,27 @@ class BridgeService:
         outbox_task = asyncio.create_task(self._outbox_loop(), name="agent-message-outbox")
         scheduler_task = asyncio.create_task(self.scheduler.run(), name="agent-message-scheduler")
         sync_task = asyncio.create_task(SyncSpoolWatcher(self.state).run(), name="agent-message-sync")
-        watcher_task = (
-            asyncio.create_task(self.watcher.run(), name="agent-message-spool")
-            if self.watcher is not None
-            else None
-        )
+        usage_task = asyncio.create_task(self._usage_loop(), name="agent-message-usage")
+        monitor = ProgressMonitor(self.state, self._outbox_wake.set)
+        monitor_task = asyncio.create_task(monitor.run(), name="agent-message-monitor")
+        tasks = [outbox_task, scheduler_task, sync_task, usage_task, monitor_task]
+        if self.watcher is not None:
+            tasks.append(asyncio.create_task(self.watcher.run(), name="agent-message-spool"))
         try:
-            tasks = [outbox_task, scheduler_task, sync_task] + ([watcher_task] if watcher_task else [])
-            await asyncio.gather(*tasks)
+            # Keep cancellation of this supervisor separate from worker cancellation
+            # so each worker can observe its stop flag before leaving its current wait.
+            done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_EXCEPTION)
+            for task in done:
+                task.result()
         finally:
             self._closing = True
+            monitor.stop()
             if self.watcher is not None:
                 self.watcher.stop()
             await self.scheduler.shutdown()
-            outbox_task.cancel()
-            scheduler_task.cancel()
-            sync_task.cancel()
-            if watcher_task is not None:
-                watcher_task.cancel()
-            await asyncio.gather(
-                outbox_task,
-                scheduler_task,
-                sync_task,
-                *([watcher_task] if watcher_task is not None else []),
-                return_exceptions=True,
-            )
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
             self.state.close()
 
 

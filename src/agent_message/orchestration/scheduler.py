@@ -16,6 +16,7 @@ from ..core.state import StateStore
 from ..core.transfer import ensure_send_script
 from ..core.session_sync import install_sync_scripts, install_chat_list
 from ..agents.codex_sessions import CodexSessionStore
+from ..agents.codex import CODEX_LIFECYCLE_PROGRESS
 from pathlib import Path
 import sqlite3
 from ..runtimes.container.runner import terminate_container_process
@@ -89,6 +90,7 @@ class Scheduler:
         )
         last_progress_at = 0.0
         last_progress = ""
+        last_activity = ""
 
         async def on_pid(pid: int) -> None:
             self.state.set_run_pid(claimed.run_id, pid)
@@ -97,7 +99,10 @@ class Scheduler:
             self.state.set_task_session(claimed.task_id, session_id)
 
         async def on_progress(text: str) -> None:
-            nonlocal last_progress_at, last_progress
+            nonlocal last_progress_at, last_progress, last_activity
+            if text in CODEX_LIFECYCLE_PROGRESS and text != last_activity:
+                self.state.record_run_activity(claimed.run_id, text)
+                last_activity = text
             message = text.strip()[:800]
             now = asyncio.get_running_loop().time()
             if not message or message == last_progress or now - last_progress_at < 2.0:

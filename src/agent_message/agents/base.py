@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Awaitable, Callable
 
+from ..core.config import MONITOR_KEY_ENV
 from ..core.models import AgentKind, AgentResult, ClaimedRun, Task
 from ..core.session_sync import SYNC_HINT
 
@@ -23,7 +24,7 @@ ProgressCallback = Callable[[str], Awaitable[None] | None]
 _READ_CHUNK_BYTES = 64 * 1024
 _MAX_PARSED_JSON_LINE_BYTES = 1024 * 1024
 _FEISHU_ENV_PREFIX = "AGENT_MESSAGE_FEISHU_"
-_SERVICE_ONLY_ENV_KEYS = frozenset({"AGENT_MESSAGE_ALLOWED_OPEN_IDS"})
+_SERVICE_ONLY_ENV_KEYS = frozenset({"AGENT_MESSAGE_ALLOWED_OPEN_IDS", MONITOR_KEY_ENV})
 
 # Appended to every agent prompt: sending a file is an explicit script call, so the
 # agent gets a synchronous result instead of relying on output markers.

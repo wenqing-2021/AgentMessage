@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import tempfile
 import unittest
 import sqlite3
@@ -35,6 +36,50 @@ class RouterAndStateTests(unittest.TestCase):
         assert task is not None
         self.assertEqual(task.project_alias, "alpha")
         self.assertEqual(task.agent, AgentKind.CODEX)
+
+    def test_usage_is_queued_only_after_authorization_and_is_coalesced(self) -> None:
+        request = inbound("/usage")
+        unknown = InboundMessage("unknown", "unknown", "chat-2", "p2p", "ou-2", "/usage")
+        self.assertEqual(self.router.handle(unknown), [])
+        self.assertIsNone(self.state.next_usage_request())
+        self.state.authorize("ou-2")
+        self.assertEqual(self.router.handle(unknown), [])
+        self.assertIsNone(self.state.next_usage_request())
+        self.assertEqual(self.router.handle(request), [])
+        self.assertEqual(self.router.handle(request), [])
+        self.assertEqual(self.router.handle(inbound("/usage", "e2", "m2")), [])
+        request_id, owner = self.state.next_usage_request()
+        self.assertEqual(owner, "ou-1")
+        self.assertTrue(self.state.finish_usage_request(request_id, "quota"))
+        self.assertFalse(self.state.finish_usage_request(request_id, "quota"))
+        self.assertIsNone(self.state.next_usage_request())
+        self.assertEqual(self.state.next_outbox().content, "quota")
+
+    def test_monitor_commands_are_chat_and_owner_scoped(self) -> None:
+        self.router.handle(inbound("/new alpha sample", "e0", "m0"))
+        task = self.state.selected_task("chat-1", "ou-1")
+        assert task is not None
+        self.state.authorize("ou-2")
+        start = f"/monitor start {task.id} 60 provider/small"
+        wrong_owner = InboundMessage("e1", "m1", "chat-1", "p2p", "ou-2", start)
+        wrong_chat = InboundMessage("e2", "m2", "chat-2", "p2p", "ou-1", start)
+        self.assertIn("找不到", self.router.handle(wrong_owner)[0])
+        self.assertIn("找不到", self.router.handle(wrong_chat)[0])
+        self.assertIn("监控间隔", self.router.handle(inbound(f"/monitor start {task.id} 1", "e3", "m3"))[0])
+        self.assertIn("监控模型", self.router.handle(inbound(f'/monitor start {task.id} 60 "two words"', "e4", "m4"))[0])
+        message = inbound(start, "e5", "m5")
+        self.assertIn("已监控", self.router.handle(message)[0])
+        subscription, = self.state.list_monitors("chat-1", "ou-1")
+        self.assertEqual(subscription.model, "provider/small")
+        self.assertEqual(subscription.interval_seconds, 60)
+        self.assertEqual(self.router.handle(message), [])
+        self.assertEqual(self.state.list_monitors("chat-1", "ou-1"), [subscription])
+        stop = f"/monitor stop {task.id}"
+        self.assertIn("找不到", self.router.handle(InboundMessage("e6", "m6", "chat-1", "p2p", "ou-2", stop))[0])
+        self.assertIn(task.id, self.router.handle(inbound("/monitor", "e7", "m7"))[0])
+        self.assertIn("已停止监控", self.router.handle(inbound(stop, "e8", "m8"))[0])
+        self.assertEqual(self.state.list_monitors("chat-1", "ou-1"), [])
+        self.assertEqual(self.state.get_task(task.id).status, TaskStatus.QUEUED)
 
     def test_plain_text_queues_after_running_message_and_reuses_session(self) -> None:
         self.router.handle(inbound("/new alpha first", "e1", "m1"))
@@ -433,9 +478,55 @@ class ModelCommandTests(unittest.TestCase):
         self.assertIsNone(self.state.get_setting("codex_model"))
 
     def test_model_unavailable_catalog(self) -> None:
-        with patch("agent_message.orchestration.router.list_codex_models", return_value=[]):
+        with patch.dict("os.environ", {"CODEX_HOME": self.temp.name}):
             reply = self.router.handle(inbound("/model"))
         self.assertIn("无法读取 Codex 模型目录", reply[0])
+
+    def test_model_uses_relative_catalog_from_codex_config_directory(self) -> None:
+        codex_home = Path(self.temp.name) / "codex"
+        codex_home.mkdir()
+        (codex_home / "config.toml").write_text(
+            'model_catalog_json = "opencodex-catalog.json"\n', encoding="utf-8",
+        )
+        (codex_home / "opencodex-catalog.json").write_text(json.dumps({"models": [
+            {"slug": "kimi-code/k3", "visibility": "list", "priority": 5},
+            {"slug": "deepseek/deepseek-v4-pro", "visibility": "list", "priority": 0},
+            {"slug": "codex-auto-review", "visibility": "hide", "priority": 1},
+        ]}), encoding="utf-8")
+        (codex_home / "models_cache.json").write_text(
+            json.dumps({"models": [{"slug": "cached-gpt"}]}), encoding="utf-8",
+        )
+        with patch.dict("os.environ", {"CODEX_HOME": str(codex_home)}):
+            reply = self.router.handle(inbound("/model", "e-list", "m-list"))[0]
+            self.assertIn("1. deepseek/deepseek-v4-pro", reply)
+            self.assertIn("2. kimi-code/k3", reply)
+            self.assertNotIn("codex-auto-review", reply)
+            self.assertNotIn("cached-gpt", reply)
+            self.router.handle(inbound("/model 2", "e-select", "m-select"))
+            self.assertEqual(self.state.get_setting("codex_model"), "kimi-code/k3")
+
+    def test_model_falls_back_to_picker_visible_cache_when_custom_catalog_is_missing(self) -> None:
+        codex_home = Path(self.temp.name) / "codex"
+        codex_home.mkdir()
+        (codex_home / "config.toml").write_text(
+            f'model_catalog_json = "{codex_home / "missing.json"}"\n', encoding="utf-8",
+        )
+        (codex_home / "models_cache.json").write_text(json.dumps({"models": [
+            {"slug": "hidden-model", "visibility": "hide"},
+            {
+                "slug": "cached-model", "visibility": "list", "default_reasoning_level": "low",
+                "supported_reasoning_levels": [{"effort": "low"}],
+            },
+        ]}), encoding="utf-8")
+        with patch.dict("os.environ", {"CODEX_HOME": str(codex_home)}):
+            reply = self.router.handle(inbound("/model", "e-list", "m-list"))[0]
+            self.assertIn("1. cached-model；思考强度：low", reply)
+            self.assertNotIn("hidden-model", reply)
+            self.router.handle(inbound("/model 1", "e-select", "m-select"))
+            self.assertEqual(self.state.get_setting("codex_model"), "cached-model")
+            self.assertEqual(self.state.get_setting("codex_reasoning_effort"), "low")
+            self.router.handle(inbound("/model unlisted-model", "e-explicit", "m-explicit"))
+            self.assertEqual(self.state.get_setting("codex_model"), "unlisted-model")
 
     def test_claimed_run_includes_selected_model(self) -> None:
         self.state.set_setting("codex_model", "deepseek/deepseek-v4-pro")

@@ -76,6 +76,7 @@ class AdapterTests(unittest.TestCase):
             "AGENT_MESSAGE_FEISHU_APP_SECRET": "secret_private",
             "AGENT_MESSAGE_FEISHU_FUTURE_SETTING": "future_private",
             "AGENT_MESSAGE_ALLOWED_OPEN_IDS": "ou_private",
+            "AGENT_MESSAGE_MONITOR_API_KEY": "monitor_private",
         }
         retained = {
             "HOME": "/home/tester",

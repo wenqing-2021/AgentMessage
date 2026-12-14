@@ -6,6 +6,7 @@ import shlex
 from dataclasses import dataclass
 from typing import Literal, cast
 
+from ..core.config import MONITOR_MAX_INTERVAL, MONITOR_MIN_INTERVAL, valid_monitor_model
 from ..core.models import AgentKind
 
 
@@ -22,7 +23,10 @@ class NewTaskCommand:
 
 @dataclass(frozen=True)
 class SimpleCommand:
-    name: Literal["use", "status", "stop", "logs", "chat", "model", "compact", "send", "help", "list", "history"]
+    name: Literal[
+        "use", "status", "stop", "logs", "chat", "model", "compact", "send", "help",
+        "list", "history", "usage",
+    ]
     task_id: str | None = None
     log_lines: int | None = None
     log_source: Literal["agent", "sandbox", "container"] = "agent"
@@ -31,7 +35,15 @@ class SimpleCommand:
     file_path: str | None = None
 
 
-ParsedCommand = NewTaskCommand | SimpleCommand | None
+@dataclass(frozen=True)
+class MonitorCommand:
+    action: Literal["start", "stop", "status"]
+    task_id: str | None = None
+    interval_seconds: int | None = None
+    model: str | None = None
+
+
+ParsedCommand = NewTaskCommand | SimpleCommand | MonitorCommand | None
 
 
 HELP_TEXT = """先认识 4 个概念：
@@ -58,6 +70,10 @@ HELP_TEXT = """先认识 4 个概念：
 /compact
 → 压缩当前 Codex session 上下文，保留会话；若正在运行则排队。
 /status 或 /status a1b2c3d4
+/usage
+→ 查看 Codex 已用及剩余额度、重置倒计时和配置的账户到期时间。
+/monitor start a1b2c3d4 [间隔秒数] [模型ID|none]
+→ 后台跟踪该任务。/monitor 查看监控列表，/monitor stop a1b2c3d4 停止监控。
 /list
 → 仅显示当前项目最新创建的 5 个未归档 Codex Chats 标题。
 /history a1b2c3d4
@@ -73,6 +89,30 @@ HELP_TEXT = """先认识 4 个概念：
 不确定当前任务时先发送 /status。任务描述不是任务 ID。"""
 
 
+def _parse_monitor(args: list[str]) -> MonitorCommand:
+    if args in ([], ["status"]):
+        return MonitorCommand("status")
+    if len(args) == 2 and args[0] == "stop":
+        return MonitorCommand("stop", args[1])
+    if not 2 <= len(args) <= 4 or args[0] != "start":
+        raise CommandError(
+            "用法：/monitor [status]、/monitor stop <任务ID>，或 "
+            "/monitor start <任务ID> [间隔秒数] [模型ID|none]"
+        )
+    interval = None
+    if len(args) >= 3:
+        try:
+            interval = int(args[2])
+        except ValueError:
+            raise CommandError("监控间隔必须是整数秒。") from None
+        if not MONITOR_MIN_INTERVAL <= interval <= MONITOR_MAX_INTERVAL:
+            raise CommandError(f"监控间隔必须介于 {MONITOR_MIN_INTERVAL} 和 {MONITOR_MAX_INTERVAL} 秒。")
+    model = args[3] if len(args) == 4 else None
+    if model is not None and not valid_monitor_model(model):
+        raise CommandError("请填写有效的监控模型 ID，或填写 none 使用状态播报。")
+    return MonitorCommand("start", args[1], interval, model)
+
+
 def parse_command(text: str) -> ParsedCommand:
     text = text.strip()
     if not text.startswith("/"):
@@ -84,6 +124,12 @@ def parse_command(text: str) -> ParsedCommand:
     if not parts:
         raise CommandError("空命令。")
     command = parts[0].lower()
+    if command == "/usage":
+        if len(parts) != 1:
+            raise CommandError("用法：/usage")
+        return SimpleCommand("usage")
+    if command == "/monitor":
+        return _parse_monitor(parts[1:])
     if command == "/list":
         if len(parts) != 1:
             raise CommandError("用法：/list")

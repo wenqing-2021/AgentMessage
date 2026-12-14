@@ -1,11 +1,4 @@
-'''Discover the Codex model catalog injected by opencodex.
-
-opencodex runs a local OpenAI-compatible proxy and points the official Codex
-CLI at it by injecting model_catalog_json into ~/.codex/config.toml.
-That catalog is the authoritative list of models Codex can select with -m.
-Reading it here keeps model listing deterministic and proxy-independent, so
-/model works even when the proxy is temporarily stopped.
-'''
+"""Read the configured Codex model catalog and the CLI's local model cache."""
 
 from __future__ import annotations
 
@@ -25,12 +18,13 @@ REASONING_EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max",
 
 @dataclass(frozen=True)
 class CodexModel:
-    '''A single selectable model: slug is what codex -m accepts.'''
+    """A catalog entry with its CLI model slug and reasoning options."""
 
     slug: str
     display_name: str
     reasoning_levels: tuple[str, ...] | None = None
     default_reasoning_level: str | None = None
+    visible_in_picker: bool = True
 
 
 def codex_home() -> Path:
@@ -52,31 +46,42 @@ def load_codex_config(path: Path | None = None) -> dict[str, object]:
         return {}
 
 
-def _catalog_path(raw: dict[str, object]) -> Path | None:
-    candidate = raw.get('model_catalog_json')
-    if not isinstance(candidate, str) or not candidate.strip():
-        return None
-    return Path(candidate).expanduser()
-
-
 def list_codex_models(config_path: Path | None = None) -> list[CodexModel]:
-    '''Return the catalog models Codex can select, preserving catalog order.'''
-    raw = load_codex_config(config_path)
-    catalog_path = _catalog_path(raw)
-    if catalog_path is None or not catalog_path.is_file():
+    """Return models from the configured catalog in Codex picker priority order."""
+    config_path = config_path or codex_config_path()
+    candidate = load_codex_config(config_path).get('model_catalog_json')
+    if not isinstance(candidate, str) or not candidate.strip():
         return []
+    # Codex resolves relative catalog paths from the directory containing config.toml.
+    path = config_path.parent / Path(candidate).expanduser()
+    return _read_models(path)
+
+
+def list_cached_codex_models() -> list[CodexModel]:
+    """Return the models visible in the local Codex CLI picker cache."""
+    return [
+        model for model in _read_models(codex_home() / "models_cache.json")
+        if model.visible_in_picker
+    ]
+
+
+def _picker_priority(item: dict[str, object]) -> int | float:
+    priority = item.get('priority')
+    return priority if type(priority) is int else float('inf')
+
+
+def _read_models(path: Path) -> list[CodexModel]:
     try:
-        with catalog_path.open('rb') as handle:
+        with path.open('rb') as handle:
             catalog = json.load(handle)
-    except (json.JSONDecodeError, OSError):
+    except (ValueError, OSError):
         return []
     models = catalog.get('models') if isinstance(catalog, dict) else None
     if not isinstance(models, list):
         return []
     result: list[CodexModel] = []
-    for item in models:
-        if not isinstance(item, dict):
-            continue
+    entries = (item for item in models if isinstance(item, dict))
+    for item in sorted(entries, key=_picker_priority):
         slug = item.get('slug')
         if not isinstance(slug, str) or not slug.strip():
             continue
@@ -92,7 +97,8 @@ def list_codex_models(config_path: Path | None = None) -> list[CodexModel]:
         default = item.get('default_reasoning_level')
         if not isinstance(default, str) or default not in REASONING_EFFORTS:
             default = None
-        result.append(CodexModel(slug.strip(), display_name, levels, default))
+        visible_in_picker = item.get('visibility', 'list') == 'list'
+        result.append(CodexModel(slug.strip(), display_name, levels, default, visible_in_picker))
     return result
 
 

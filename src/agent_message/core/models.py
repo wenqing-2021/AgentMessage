@@ -96,6 +96,19 @@ class OutboxMessage:
 
 
 @dataclass(frozen=True)
+class MonitorSubscription:
+    task_id: str
+    project_alias: str
+    chat_id: str
+    owner_open_id: str
+    interval_seconds: int
+    model: str | None
+    generation: str
+    next_check: float
+    last_fingerprint: str | None
+
+
+@dataclass(frozen=True)
 class SandboxJob:
     id: int
     task_id: str

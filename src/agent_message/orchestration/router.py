@@ -10,9 +10,10 @@ from pathlib import Path
 
 from ..agents.codex_sessions import CodexSessionStore
 from ..agents.model_catalog import (
-    REASONING_EFFORTS, configured_codex_model, configured_reasoning_effort, list_codex_models,
+    REASONING_EFFORTS, configured_codex_model, configured_reasoning_effort,
+    list_cached_codex_models, list_codex_models,
 )
-from .commands import HELP_TEXT, CommandError, NewTaskCommand, SimpleCommand, parse_command
+from .commands import HELP_TEXT, CommandError, MonitorCommand, NewTaskCommand, SimpleCommand, parse_command
 from ..core.config import AppConfig
 from ..core.media import (
     IMAGE_MAX_BYTES, FILE_MAX_BYTES, INBOX_DIR, kind_for_path, resolve_project_file,
@@ -77,7 +78,34 @@ class MessageRouter:
             return self._continue(message)
         if isinstance(parsed, NewTaskCommand):
             return self._new(message, parsed)
+        if isinstance(parsed, MonitorCommand):
+            return self._monitor(message, parsed)
         return self._simple(message, parsed)
+
+    def _monitor(self, message: InboundMessage, command: MonitorCommand) -> list[str]:
+        chat, owner = message.chat_id, message.sender_open_id
+        if command.action == "status":
+            subscriptions = self.state.list_monitors(chat, owner)
+            if not subscriptions:
+                return ["当前对话没有监控订阅。发送 /monitor start <任务ID> 开启。"]
+            lines = [
+                f"{item.task_id}（{item.project_alias}） · 每 {item.interval_seconds} 秒 · "
+                f"{item.model or '状态播报'}"
+                for item in subscriptions
+            ]
+            return ["任务监控\n" + "\n".join(lines)]
+        assert command.task_id is not None
+        if command.action == "stop":
+            if self.state.stop_monitor(command.task_id, chat, owner):
+                return [f"已停止监控任务 {command.task_id}。"]
+            return ["找不到该任务的监控订阅。"]
+        interval = command.interval_seconds or self.config.monitor.interval_seconds
+        model = command.model if command.model is not None else self.config.monitor.model
+        if model == "none":
+            model = None
+        if not self.state.configure_monitor(command.task_id, chat, owner, interval, model):
+            return ["找不到该任务 ID。"]
+        return [f"已监控任务 {command.task_id}，每 {interval} 秒检查，模式为 {model or '状态播报'}。"]
 
     def _attachment(self, message: InboundMessage) -> list[str]:
         """Download an inbound image/file into the project and hand its path to the agent."""
@@ -169,6 +197,9 @@ class MessageRouter:
         return [f"{prefix}任务 {updated.id}。"]
 
     def _simple(self, message: InboundMessage, command: SimpleCommand) -> list[str]:
+        if command.name == "usage":
+            self.state.queue_usage_request(message)
+            return []
         if command.name == "list":
             task = self.state.selected_task(message.chat_id, message.sender_open_id)
             alias = task.project_alias if task else self.config.service.default_chat_project
@@ -290,13 +321,20 @@ class MessageRouter:
         raise AssertionError(f"unhandled command: {command.name}")
 
     def _model(self, command: SimpleCommand) -> list[str]:
-        models = list_codex_models()
+        configured_models = list_codex_models()
+        models = (
+            [model for model in configured_models if model.visible_in_picker]
+            if configured_models else list_cached_codex_models()
+        )
         current = self.state.get_setting("codex_model") or configured_codex_model()
         effort = self.state.get_setting("codex_reasoning_effort") or configured_reasoning_effort()
         if command.model_name is None:
             if not models:
-                return ["无法读取 Codex 模型目录：请确认 model_catalog_json 指向有效目录。"]
-            lines = ["可用 Codex 模型（按目录顺序编号）："]
+                return ["无法读取 Codex 模型目录。可发送 /model <模型名称> 选择已知模型。"]
+            lines = [
+                "可用 Codex 模型："
+                if configured_models else "Codex 本地缓存模型："
+            ]
             for index, model in enumerate(models, 1):
                 label = model.slug
                 if model.display_name != model.slug:
@@ -333,8 +371,8 @@ class MessageRouter:
             name = models[int(name) - 1].slug
         if not _valid_model_name(name):
             return ["模型名称不能为空，且不能包含空白或控制字符。发送 /model 查看可用模型。"]
-        model = next((model for model in models if model.slug == name), None)
-        if models and model is None:
+        model = next((model for model in (configured_models or models) if model.slug == name), None)
+        if configured_models and model is None:
             return [f"未知模型：{name}。发送 /model 查看完整列表。"]
         requested = command.reasoning_effort
         levels = model.reasoning_levels if model else None

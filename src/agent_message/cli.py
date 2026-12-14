@@ -59,6 +59,7 @@ def build_parser() -> argparse.ArgumentParser:
     for name, help_text in (
         ("run", "start the Feishu long-connection service"),
         ("tasks", "list locally persisted tasks"),
+        ("usage", "show Codex quotas and account time remaining"),
         ("pending-senders", "list recent Feishu sender open_ids for local bootstrap"),
     ):
         child = subcommands.add_parser(name, help=help_text)
@@ -581,6 +582,13 @@ def main(argv: list[str] | None = None) -> None:
             raise SystemExit(command_doctor(args.config, args.sandbox_project, args.container, args.app_id))
         if args.command == "tasks":
             raise SystemExit(command_tasks(args.config, args.app_id))
+        if args.command == "usage":
+            from .agents.usage import read_codex_usage
+
+            config = load_config(args.config, app_id=args.app_id)
+            available, report = asyncio.run(read_codex_usage(config))
+            print(report)
+            raise SystemExit(0 if available else 1)
         if args.command == "authorize":
             raise SystemExit(command_authorize(args.config, args.open_id, args.app_id))
         if args.command == "pending-senders":

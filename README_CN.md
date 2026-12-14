@@ -134,5 +134,3 @@ uv run agent-message authorize ou_xxx
 ## 7. 未来开发计划
 
 - [ ] 支持自动上传飞书云文档。
-- [ ] Agent 额度查询。
-- [ ] Monitor 监控等功能。

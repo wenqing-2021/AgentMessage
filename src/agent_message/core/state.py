@@ -19,8 +19,10 @@ from .models import (
     AgentKind,
     ClaimedRun,
     ContainerJob,
+    InboundMessage,
     SandboxJob,
     MessageStatus,
+    MonitorSubscription,
     OutboxMessage,
     Task,
     TaskOrigin,
@@ -195,6 +197,21 @@ class StateStore:
                     sent_at TEXT
                 );
                 CREATE INDEX IF NOT EXISTS idx_outbox_pending ON outbox(status, id);
+                CREATE TABLE IF NOT EXISTS usage_requests (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    chat_id TEXT NOT NULL,
+                    owner_open_id TEXT NOT NULL,
+                    UNIQUE(chat_id, owner_open_id)
+                );
+                CREATE TABLE IF NOT EXISTS monitors (
+                    task_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+                    interval_seconds INTEGER NOT NULL,
+                    model TEXT,
+                    generation TEXT NOT NULL,
+                    next_check REAL NOT NULL DEFAULT 0,
+                    last_fingerprint TEXT
+                );
+                CREATE INDEX IF NOT EXISTS idx_monitors_due ON monitors(next_check);
                 CREATE TABLE IF NOT EXISTS session_transcripts (
                     task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
                     position INTEGER NOT NULL,
@@ -219,6 +236,8 @@ class StateStore:
             self._add_column_if_missing("chat_context", "default_chat_task_id", "TEXT")
             self._add_column_if_missing("outbox", "kind", "TEXT NOT NULL DEFAULT 'text'")
             self._add_column_if_missing("outbox", "file_path", "TEXT")
+            self._add_column_if_missing("runs", "activity", "TEXT")
+            self._add_column_if_missing("runs", "activity_at", "TEXT")
             self._migrate_legacy_sandbox_jobs()
             self._retire_unsupported_agents()
 
@@ -301,6 +320,133 @@ class StateStore:
             return self._connection.execute(
                 "SELECT 1 FROM authorized_users WHERE open_id = ?", (open_id,)
             ).fetchone() is not None
+
+    def queue_usage_request(self, message: InboundMessage) -> None:
+        with self._lock, self._connection:
+            self._connection.execute(
+                "INSERT OR IGNORE INTO usage_requests(chat_id, owner_open_id) VALUES (?, ?)",
+                (message.chat_id, message.sender_open_id),
+            )
+
+    def next_usage_request(self) -> tuple[int, str] | None:
+        with self._lock:
+            row = self._connection.execute(
+                "SELECT id, owner_open_id FROM usage_requests ORDER BY id LIMIT 1"
+            ).fetchone()
+            return (row["id"], row["owner_open_id"]) if row is not None else None
+
+    def finish_usage_request(self, request_id: int, content: str | None) -> bool:
+        with self._lock, self._connection:
+            row = self._connection.execute(
+                "SELECT chat_id, owner_open_id FROM usage_requests WHERE id = ?",
+                (request_id,),
+            ).fetchone()
+            removed = self._connection.execute("DELETE FROM usage_requests WHERE id = ?", (request_id,))
+            if row is None or removed.rowcount != 1 or content is None:
+                return False
+            if not self.is_authorized(row["owner_open_id"]):
+                return False
+            self._insert_outbox(row["chat_id"], content)
+            return True
+
+    def configure_monitor(
+        self, task_id: str, chat_id: str, owner: str, interval_seconds: int, model: str | None,
+    ) -> bool:
+        with self._lock, self._connection:
+            cursor = self._connection.execute(
+                """
+                INSERT INTO monitors(task_id, interval_seconds, model, generation)
+                SELECT id, ?, ?, ? FROM codex_tasks
+                WHERE id = ? AND chat_id = ? AND owner_open_id = ?
+                ON CONFLICT(task_id) DO UPDATE SET interval_seconds = excluded.interval_seconds,
+                    model = excluded.model, generation = excluded.generation,
+                    next_check = 0, last_fingerprint = NULL
+                """,
+                (interval_seconds, model, uuid.uuid4().hex, task_id, chat_id, owner),
+            )
+            return cursor.rowcount == 1
+
+    def stop_monitor(self, task_id: str, chat_id: str, owner: str) -> bool:
+        with self._lock, self._connection:
+            cursor = self._connection.execute(
+                """
+                DELETE FROM monitors WHERE task_id IN (
+                    SELECT id FROM codex_tasks WHERE id = ? AND chat_id = ? AND owner_open_id = ?
+                )
+                """,
+                (task_id, chat_id, owner),
+            )
+            return cursor.rowcount == 1
+
+    def list_monitors(self, chat_id: str, owner: str) -> list[MonitorSubscription]:
+        with self._lock:
+            rows = self._connection.execute(
+                """
+                SELECT m.*, t.project_alias, t.chat_id, t.owner_open_id FROM monitors m
+                JOIN codex_tasks t ON t.id = m.task_id
+                WHERE t.chat_id = ? AND t.owner_open_id = ?
+                ORDER BY m.task_id
+                """,
+                (chat_id, owner),
+            )
+            return [MonitorSubscription(**dict(row)) for row in rows]
+
+    def next_monitor(self, now: float) -> tuple[MonitorSubscription, dict[str, object]] | None:
+        with self._lock:
+            row = self._connection.execute(
+                """
+                SELECT m.*, t.project_alias, t.chat_id, t.owner_open_id FROM monitors m
+                JOIN codex_tasks t ON t.id = m.task_id
+                WHERE m.next_check <= ? ORDER BY m.next_check, m.task_id LIMIT 1
+                """,
+                (now,),
+            ).fetchone()
+            if row is None:
+                return None
+            subscription = MonitorSubscription(**dict(row))
+            # This is the entire model data boundary. Avoid prompts, commands, paths,
+            # logs, identifiers belonging to the user, and unstructured agent text.
+            snapshot = self._connection.execute(
+                """
+                SELECT t.status AS task_status,
+                    (SELECT COUNT(*) FROM task_messages tm
+                     WHERE tm.task_id = t.id AND tm.status = 'queued') AS queued_messages,
+                    r.id AS run_id, r.status AS run_status, r.started_at AS run_started_at,
+                    r.finished_at AS run_finished_at, r.exit_code AS run_exit_code,
+                    r.activity, r.activity_at,
+                    s.id AS sandbox_job_id, s.status AS sandbox_status,
+                    s.started_at AS sandbox_started_at, s.finished_at AS sandbox_finished_at,
+                    s.exit_code AS sandbox_exit_code,
+                    c.id AS container_job_id, c.status AS container_status,
+                    c.started_at AS container_started_at, c.finished_at AS container_finished_at,
+                    c.exit_code AS container_exit_code
+                FROM codex_tasks t
+                LEFT JOIN runs r ON r.id = (SELECT MAX(id) FROM runs WHERE task_id = t.id)
+                LEFT JOIN sandbox_jobs s ON s.id = (SELECT MAX(id) FROM sandbox_jobs WHERE task_id = t.id)
+                LEFT JOIN container_jobs c ON c.id = (SELECT MAX(id) FROM container_jobs WHERE task_id = t.id)
+                WHERE t.id = ?
+                """,
+                (subscription.task_id,),
+            ).fetchone()
+            return subscription, dict(snapshot)
+
+    def finish_monitor_tick(
+        self, subscription: MonitorSubscription, next_check: float,
+        fingerprint: str | None, content: str | None,
+    ) -> bool:
+        with self._lock, self._connection:
+            cursor = self._connection.execute(
+                """
+                UPDATE monitors SET next_check = ?, last_fingerprint = ?
+                WHERE task_id = ? AND generation = ? AND next_check = ?
+                """,
+                (next_check, fingerprint, subscription.task_id, subscription.generation,
+                 subscription.next_check),
+            )
+            if cursor.rowcount != 1 or content is None or not self.is_authorized(subscription.owner_open_id):
+                return False
+            self._insert_outbox(subscription.chat_id, content)
+            return True
 
     def get_setting(self, key: str) -> str | None:
         with self._lock:
@@ -763,6 +909,13 @@ class StateStore:
         with self._lock, self._connection:
             self._connection.execute("UPDATE runs SET pid = ? WHERE id = ?", (pid, run_id))
 
+    def record_run_activity(self, run_id: int, activity: str) -> None:
+        with self._lock, self._connection:
+            self._connection.execute(
+                "UPDATE runs SET activity = ?, activity_at = ? WHERE id = ? AND status = 'running'",
+                (activity, _now(), run_id),
+            )
+
     def last_chat_for_project(self, project_alias: str) -> tuple[str, str] | None:
         """Return (chat_id, task_id) of the project's most recent run.
 
@@ -1167,11 +1320,16 @@ class StateStore:
         if kind != "text" and not file_path:
             raise ValueError("Media outbox entries require file_path")
         with self._lock, self._connection:
-            self._connection.execute(
-                "INSERT INTO outbox(chat_id, content, kind, file_path, status, created_at) "
-                "VALUES (?, ?, ?, ?, 'pending', ?)",
-                (chat_id, content, kind, file_path, _now()),
-            )
+            self._insert_outbox(chat_id, content, kind, file_path)
+
+    def _insert_outbox(
+        self, chat_id: str, content: str, kind: str = "text", file_path: str | None = None,
+    ) -> None:
+        self._connection.execute(
+            "INSERT INTO outbox(chat_id, content, kind, file_path, status, created_at) "
+            "VALUES (?, ?, ?, ?, 'pending', ?)",
+            (chat_id, content, kind, file_path, _now()),
+        )
 
     def next_outbox(self) -> OutboxMessage | None:
         with self._lock:

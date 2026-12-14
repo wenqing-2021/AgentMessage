@@ -33,9 +33,10 @@ class ProgressAdapter(FinishedAdapter):
     async def execute(self, run: ClaimedRun, on_pid, on_session=None, on_progress=None):  # type: ignore[no-untyped-def]
         result = await super().execute(run, on_pid, on_session, on_progress)
         if on_progress:
-            callback = on_progress("Codex 正在执行本地命令。")
-            if asyncio.iscoroutine(callback):
-                await callback
+            for text in ("Codex 正在执行本地命令。", "Codex：private live commentary"):
+                callback = on_progress(text)
+                if asyncio.iscoroutine(callback):
+                    await callback
         return result
 
 
@@ -150,6 +151,9 @@ class SchedulerTests(unittest.TestCase):
                 ):
                     asyncio.run(scheduler._run_claim(claimed))
                 self.assertTrue(any("进度：Codex 正在执行本地命令。" in text for _, text in replies))
+                self.assertTrue(state.configure_monitor(task.id, "chat-1", "ou-1", 60, None))
+                _, snapshot = state.next_monitor(0)
+                self.assertEqual(snapshot["activity"], "Codex 正在执行本地命令。")
             finally:
                 state.close()
 

@@ -24,6 +24,25 @@ from ..runtimes.sandbox.policy import sandbox_instructions, sandbox_turn_prefix
 _SANDBOX_MCP_SERVER_ID = "agent_message_sandbox"
 _CONTAINER_MCP_SERVER_ID = "agent_message_container"
 
+_LIFECYCLE_PROGRESS = {
+    "thread.started": "Codex 会话已建立。",
+    "turn.started": "Codex 正在分析任务。",
+    "item.started": {
+        "command_execution": "Codex 正在执行本地命令。",
+        "file_change": "Codex 正在修改项目文件。",
+        "agent_message": "Codex 正在整理中间说明。",
+    },
+    "item.completed": {
+        "command_execution": "Codex 已完成一项本地命令。",
+        "file_change": "Codex 已完成一项文件修改。",
+    },
+}
+CODEX_LIFECYCLE_PROGRESS = frozenset(
+    text
+    for event in _LIFECYCLE_PROGRESS.values()
+    for text in (event.values() if isinstance(event, dict) else (event,))
+)
+
 
 def _toml_string(value: str) -> str:
     return json.dumps(value, ensure_ascii=False)
@@ -152,29 +171,17 @@ def _extract_text(value: object) -> str | None:
 def _extract_progress(value: dict[str, object]) -> str | None:
     """Return safe lifecycle updates; never expose reasoning or tool output."""
     event_type = value.get("type")
-    if event_type == "thread.started":
-        return "Codex 会话已建立。"
-    if event_type == "turn.started":
-        return "Codex 正在分析任务。"
+    progress = _LIFECYCLE_PROGRESS.get(event_type) if isinstance(event_type, str) else None
+    if isinstance(progress, str):
+        return progress
     item = value.get("item")
     if not isinstance(item, dict):
         return None
     item_type = item.get("type")
-    if event_type == "item.started":
-        return {
-            "command_execution": "Codex 正在执行本地命令。",
-            "file_change": "Codex 正在修改项目文件。",
-            "agent_message": "Codex 正在整理中间说明。",
-        }.get(item_type)
-    if event_type == "item.completed":
-        if item_type == "agent_message":
-            text = _extract_text(item)
-            return f"Codex：{text[:700]}" if text else None
-        return {
-            "command_execution": "Codex 已完成一项本地命令。",
-            "file_change": "Codex 已完成一项文件修改。",
-        }.get(item_type)
-    return None
+    if event_type == "item.completed" and item_type == "agent_message":
+        text = _extract_text(item)
+        return f"Codex：{text[:700]}" if text else None
+    return progress.get(item_type) if isinstance(progress, dict) and isinstance(item_type, str) else None
 
 
 class CodexAdapter(AgentAdapter):

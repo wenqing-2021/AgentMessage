@@ -315,6 +315,9 @@ write_credentials_file() {
         printf 'AGENT_MESSAGE_FEISHU_APP_ID=%s\n' "$app_id"
         printf 'AGENT_MESSAGE_FEISHU_APP_SECRET=%s\n' "$app_secret"
         printf 'AGENT_MESSAGE_ALLOWED_OPEN_IDS=%s\n' "$allowed_open_ids"
+        if [[ -f $ENV_FILE ]]; then
+            awk '/^AGENT_MESSAGE_MONITOR_API_KEY=/' "$ENV_FILE"
+        fi
     } >"$temporary"
     chmod 600 "$temporary"
     mv "$temporary" "$ENV_FILE"

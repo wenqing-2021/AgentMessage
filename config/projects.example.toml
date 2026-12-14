@@ -11,6 +11,8 @@ default_chat_project = "agent_message"
 codex_tool_network = true
 stop_grace_seconds = 10
 final_message_limit = 3500
+# Optional account/subscription end time. Include an explicit timezone.
+# account_expires_at = "2027-01-01T00:00:00+08:00"
 # Global commit identity shared by every bubblewrap sandbox project:
 # sandbox_git_user_name = "Alice"
 # sandbox_git_user_email = "alice@example.com"
@@ -18,6 +20,14 @@ final_message_limit = 3500
 # sandbox_ssh_agent_socket = "/run/user/1000/agent-message-ssh/agent.sock"
 # sandbox_ssh_known_hosts = "/home/alice/.ssh/known_hosts"
 # sandbox_readonly_paths = ["/opt/quarto", "/etc/fonts"]
+
+[monitor]
+interval_seconds = 300
+# Feishu /monitor start can override the interval and model for each task.
+# Omit model for status-only reports. Put provider credentials in the service
+# environment as AGENT_MESSAGE_MONITOR_API_KEY.
+# model = "your-provider-model-id"
+# endpoint = "https://api.openai.com/v1/chat/completions"
 
 [projects.agent_message]
 path = "/home/alice/workspace/agent_message"

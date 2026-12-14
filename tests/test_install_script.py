@@ -15,6 +15,26 @@ INSTALLER = ROOT / "install.sh"
 
 
 class InstallScriptTests(unittest.TestCase):
+    def test_rotating_feishu_credentials_preserves_monitor_key(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            shell = r'''
+source "$1"
+CONFIG_DIR="$2/config"
+ENV_FILE="$CONFIG_DIR/feishu.env"
+write_credentials_file cli_primary old_secret ''
+printf 'AGENT_MESSAGE_MONITOR_API_KEY=%s\n' 'mock_monitor_key' >>"$ENV_FILE"
+write_credentials_file cli_primary new_secret ''
+'''
+            result = subprocess.run(
+                ["bash", "-c", shell, "bash", str(INSTALLER), temp],
+                capture_output=True, text=True, timeout=15,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            env_file = Path(temp) / "config" / "feishu.env"
+            self.assertIn("AGENT_MESSAGE_MONITOR_API_KEY=mock_monitor_key", env_file.read_text())
+            self.assertNotIn("mock_monitor_key", result.stdout + result.stderr)
+            self.assertEqual(env_file.stat().st_mode & 0o777, 0o600)
+
     def test_existing_install_default_only_shows_information(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             shell = r'''

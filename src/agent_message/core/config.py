@@ -5,7 +5,9 @@ from __future__ import annotations
 import os
 import re
 from dataclasses import dataclass, field, replace
+from datetime import datetime
 from pathlib import Path, PurePosixPath
+from urllib.parse import urlsplit
 
 try:  # Python 3.11+
     import tomllib
@@ -22,6 +24,14 @@ class ConfigError(ValueError):
 # Only this project may be shared with a bot other than the primary one; every
 # other project stays exclusive to the primary bot.
 SHARED_PROJECT_ALIAS = "agent_message"
+MONITOR_MIN_INTERVAL = 60
+MONITOR_MAX_INTERVAL = 86400
+MONITOR_DEFAULT_ENDPOINT = "https://api.openai.com/v1/chat/completions"
+MONITOR_KEY_ENV = "AGENT_MESSAGE_MONITOR_API_KEY"
+
+
+def valid_monitor_model(value: object) -> bool:
+    return isinstance(value, str) and bool(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:/-]{0,199}", value))
 
 
 @dataclass(frozen=True)
@@ -70,6 +80,14 @@ class ServiceConfig:
     sandbox_ssh_agent_socket: Path | None = None
     sandbox_ssh_known_hosts: Path | None = None
     sandbox_readonly_paths: tuple[Path, ...] = ()
+    account_expires_at: datetime | None = None
+
+
+@dataclass(frozen=True)
+class MonitorConfig:
+    interval_seconds: int = 300
+    model: str | None = None
+    endpoint: str = MONITOR_DEFAULT_ENDPOINT
 
 
 @dataclass(frozen=True)
@@ -87,6 +105,7 @@ class AppConfig:
     bots: dict[str, BotConfig] = field(default_factory=dict)
     primary_app_id: str | None = None
     selected_app_id: str | None = None
+    monitor: MonitorConfig = field(default_factory=MonitorConfig)
 
     @property
     def app_id(self) -> str | None:
@@ -118,6 +137,51 @@ def _parse_agent(value: object, label: str) -> AgentKind:
     except ValueError as exc:
         allowed = ", ".join(member.value for member in AgentKind)
         raise ConfigError(f"{label} must be one of: {allowed}") from exc
+
+
+def _account_expiry(value: object) -> datetime | None:
+    if value is None:
+        return None
+    try:
+        if isinstance(value, str):
+            if value.endswith("Z"):
+                value = value[:-1] + "+00:00"
+            value = datetime.fromisoformat(value)
+        if isinstance(value, datetime) and value.utcoffset() is not None:
+            return value
+    except ValueError:
+        pass
+    raise ConfigError("[service].account_expires_at must be an ISO 8601 datetime with a timezone")
+
+
+def _parse_monitor(raw: object) -> MonitorConfig:
+    if not isinstance(raw, dict) or set(raw) - {"interval_seconds", "model", "endpoint"}:
+        raise ConfigError("[monitor] only accepts interval_seconds, model and endpoint")
+    interval = raw.get("interval_seconds", MonitorConfig.interval_seconds)
+    if type(interval) is not int or not MONITOR_MIN_INTERVAL <= interval <= MONITOR_MAX_INTERVAL:
+        raise ConfigError("[monitor].interval_seconds must be an integer from 60 to 86400")
+    model = raw.get("model")
+    if model is not None and (model == "none" or not valid_monitor_model(model)):
+        raise ConfigError("[monitor].model must be a valid model ID")
+    endpoint = raw.get("endpoint", MONITOR_DEFAULT_ENDPOINT)
+    try:
+        if not isinstance(endpoint, str) or any(
+            char.isspace() or ord(char) < 32 or ord(char) == 127 or char in "\\?#" for char in endpoint
+        ):
+            raise ValueError
+        url = urlsplit(endpoint)
+        port = url.port
+        if (not url.hostname or url.username is not None or port == 0
+                or not url.path.endswith("/chat/completions")
+                or not (url.scheme == "https" or
+                        (url.scheme == "http" and url.hostname in {"localhost", "127.0.0.1", "::1"}))):
+            raise ValueError
+    except ValueError:
+        raise ConfigError(
+            "[monitor].endpoint must be a chat/completions URL using HTTPS or loopback HTTP, "
+            "without credentials, query or fragment"
+        ) from None
+    return MonitorConfig(interval, model, endpoint)
 
 
 def load_config(path: str | Path, *, app_id: str | None = None) -> AppConfig:
@@ -445,9 +509,11 @@ def load_config(path: str | Path, *, app_id: str | None = None) -> AppConfig:
             sandbox_ssh_agent_socket=ssh_paths.get("ssh_agent_socket"),
             sandbox_ssh_known_hosts=ssh_paths.get("ssh_known_hosts"),
             sandbox_readonly_paths=readonly_paths,
+            account_expires_at=_account_expiry(service_raw.get("account_expires_at")),
         ),
         bots=bots,
         primary_app_id=primary_app_id,
+        monitor=_parse_monitor(raw.get("monitor", {})),
     )
     if not bots:
         if app_id is not None:

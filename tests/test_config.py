@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import tempfile
 import unittest
+from datetime import timedelta
 from pathlib import Path
 
 from agent_message.core.config import ConfigError, load_config
@@ -10,6 +11,46 @@ from tests.helpers import make_config
 
 
 class ConfigTests(unittest.TestCase):
+    def test_loads_account_expiry_and_monitor_defaults(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            config = make_config(Path(temp))
+            self.assertIsNone(config.service.account_expires_at)
+            self.assertIsNone(config.monitor.model)
+            self.assertEqual(config.monitor.interval_seconds, 300)
+            original = config.config_path.read_text()
+            config.config_path.write_text(
+                original.replace("[service]\n", '[service]\naccount_expires_at = "2027-01-01T09:00:00+08:00"\n')
+                + '\n[monitor]\ninterval_seconds = 60\nmodel = "provider/small"\n'
+                'endpoint = "http://127.0.0.1:1234/v1/chat/completions"\n'
+            )
+            loaded = load_config(config.config_path)
+            self.assertEqual(loaded.service.account_expires_at.utcoffset(), timedelta(hours=8))
+            self.assertEqual(loaded.monitor.interval_seconds, 60)
+            self.assertEqual(loaded.monitor.model, "provider/small")
+            self.assertIn("127.0.0.1", loaded.monitor.endpoint)
+
+    def test_rejects_bad_monitor_config_and_naive_expiry(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            config = make_config(Path(temp))
+            original = config.config_path.read_text()
+            for setting in (
+                "interval_seconds = true", "interval_seconds = 59", "interval_seconds = 86401",
+                'model = "two words"', 'model = "none"', 'api_key = "private"',
+                'endpoint = "http://provider.example/v1/chat/completions"',
+                'endpoint = "https://user:secret@provider.example/v1/chat/completions"',
+                'endpoint = "https://provider.example/v1/chat/completions?key=example"',
+                'endpoint = "https://provider.example:invalid/v1/chat/completions"',
+            ):
+                with self.subTest(setting=setting):
+                    config.config_path.write_text(original + f"\n[monitor]\n{setting}\n")
+                    with self.assertRaisesRegex(ConfigError, r"\[monitor\]"):
+                        load_config(config.config_path)
+            config.config_path.write_text(
+                original.replace("[service]\n", "[service]\naccount_expires_at = 2027-01-01T09:00:00\n")
+            )
+            with self.assertRaisesRegex(ConfigError, "account_expires_at"):
+                load_config(config.config_path)
+
     def test_loads_absolute_whitelisted_projects(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             config = make_config(Path(temp), ("alpha", "beta"))

@@ -134,5 +134,3 @@ Send `/help` again. A reply confirms the connection.
 ## 7. Roadmap
 
 - [ ] Automatic uploads to Feishu cloud documents.
-- [ ] Agent quota queries.
-- [ ] Monitor and related monitoring features.
